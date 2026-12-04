@@ -22,7 +22,7 @@ So the conversion runs in GitHub Actions and the TV is served a compact `epg.jso
    end is not after its start, or which lasts more than 24 hours, is dropped. Each rule
    prints a counter at the end of a run. The window is 36 h ahead because scheduled GitHub
    runs are delayed by many hours (measured up to 26 h between runs).
-4. The workflow `.github/workflows/epg.yml` runs the generator on a schedule (every 2
+4. The workflow `.github/workflows/epg.yml` runs the generator on a schedule (nominally every 2
    hours) in a read-only `generate` job, hands the file to a separate `publish` job
    through an artifact, and that job publishes it to the `epg-data` branch. The workflow
    refuses to publish a file larger than 3,000,000 bytes.
