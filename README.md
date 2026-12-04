@@ -15,9 +15,10 @@ Roku Channel Store.
   toggle with `*` or long-press OK.
 - **Player** — HLS video with an info overlay, channel zap (▲/▼), a side zapper panel
   (◀), **previous channel** on the Replay button, and an error dialog with retry / next /
-  back. A stream that stalls is caught by a watchdog instead of spinning forever.
+  back. An interrupted stream reconnects by itself: up to three attempts with a short
+  back-off, then the dialog; a circuit breaker stops a flapping stream from looping.
 - **Resume** — the last channel watched for 10 seconds starts again at the next launch
-  (Settings: `Resume last channel: On/Off`).
+  (Settings: `Resume last channel: On/Off`). With the switch off the app opens on Recent.
 - **Search** — the app draws its own on-screen keyboard (Latin, Cyrillic and digits), with
   live results beside it. Matching is transliteration-aware: a query typed in either
   alphabet finds channels named in either.
