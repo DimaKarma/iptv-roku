@@ -80,11 +80,19 @@ class Bounds(unittest.TestCase):
         self.assertFalse(g.span_ok(1000, 999))
         self.assertEqual(g.BOUND_DROPS["bad_span"], 3)
 
-    def test_cap_keeps_the_earliest_eighty(self):
-        epg = {"A": [{"s": i, "e": i + 10, "t": "x"} for i in reversed(range(85))],
+    def test_constants_are_pinned(self):
+        # A silent change of either value must turn the suite red: the 36 h window is what
+        # lets the TV guide survive hours-late scheduled runs, and the cap is sized so that
+        # ordinary channels keep the whole window.
+        self.assertEqual(g.WINDOW_AHEAD, 36 * 3600)
+        self.assertEqual(g.MAX_PROGRAMMES_PER_CHANNEL, 300)
+
+    def test_cap_keeps_the_earliest(self):
+        cap = g.MAX_PROGRAMMES_PER_CHANNEL
+        epg = {"A": [{"s": i, "e": i + 10, "t": "x"} for i in reversed(range(cap + 5))],
                "B": [{"s": 1, "e": 2, "t": "y"}]}
         g.cap_programmes(epg)
-        self.assertEqual([p["s"] for p in epg["A"]], list(range(80)))
+        self.assertEqual([p["s"] for p in epg["A"]], list(range(cap)))
         self.assertEqual(len(epg["B"]), 1)
         self.assertEqual(g.BOUND_DROPS["over_cap"], 5)
 
@@ -103,8 +111,9 @@ class Pipeline(unittest.TestCase):
     def test_main_applies_every_bound(self):
         now = int(time.time())
         rows = []
-        # 90 ordinary 30-minute programmes inside the window
-        for i in range(90):
+        # cap + 10 ordinary 30-minute programmes inside the window
+        cap = g.MAX_PROGRAMMES_PER_CHANNEL
+        for i in range(cap + 10):
             s = now + i * 60
             rows.append((s, s + 1800, "Show %d" % i))
         rows.append((now + 100, now + 100, "zero length"))
@@ -132,7 +141,7 @@ class Pipeline(unittest.TestCase):
 
         progs = data["epg"]["Alpha"]
         self.assertEqual(data["count"], 1)
-        self.assertEqual(len(progs), 80)
+        self.assertEqual(len(progs), cap)
         self.assertEqual(progs, sorted(progs, key=lambda p: p["s"]))
         titles = [p["t"] for p in progs]
         self.assertNotIn("zero length", titles)
@@ -143,7 +152,7 @@ class Pipeline(unittest.TestCase):
             self.assertLessEqual(p["e"] - p["s"], 86400)
             self.assertLessEqual(len(p["t"]), 120)
         self.assertEqual(g.BOUND_DROPS["bad_span"], 3)
-        self.assertEqual(g.BOUND_DROPS["over_cap"], 91 - 80)   # 90 + the long title row, minus 80
+        self.assertEqual(g.BOUND_DROPS["over_cap"], 11)   # cap + 10 + the long title row, minus cap
         self.assertEqual(g.BOUND_DROPS["title_truncated"], 1)
         report = out.getvalue()
         self.assertIn("bad span", report)

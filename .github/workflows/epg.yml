@@ -2,7 +2,9 @@ name: Generate EPG
 
 on:
   schedule:
-    - cron: '0 */2 * * *'   # every 2 hours (UTC); Actions may delay it by a few minutes
+    - cron: '17 */2 * * *'  # every 2 hours (UTC), nominally. Scheduled runs are best-effort and
+                            # were measured hours late (up to 26 h apart); minute 17 avoids the
+                            # top-of-hour queue. The 36 h window in generate_epg.py absorbs the delay.
   workflow_dispatch:          # manual run from the Actions tab
 
 permissions:
@@ -55,7 +57,7 @@ jobs:
           " epg/epg.json
 
           # A guide this large means a bound in the generator stopped working (the real
-          # file is under 1 MB). Refuse it here so the run goes red instead of publishing.
+          # file is about 1.8 MB). Refuse it here so the run goes red instead of publishing.
           size=$(wc -c < epg/epg.json)
           echo "epg.json size: $size bytes"
           [ "$size" -le 3000000 ] || { echo "epg.json is $size bytes, over the 3000000 byte limit; refusing to publish"; exit 1; }

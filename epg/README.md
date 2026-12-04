@@ -16,11 +16,12 @@ So the conversion runs in GitHub Actions and the TV is served a compact `epg.jso
    run (about 508 of 844 names, the figure recorded in `generate_epg.py`), because many
    playlist channels have no guide in that feed; the generator refuses to write a file
    when fewer than 40% of the names match.
-3. It cuts a `now-2h .. now+18h` window and writes `epg.json`, keyed by the EXACT
+3. It cuts a `now-2h .. now+36h` window and writes `epg.json`, keyed by the EXACT
    channel name from the playlist. The output is bounded: titles are cut to 120
-   characters, a channel keeps at most its earliest 80 programmes, and a programme whose
+   characters, a channel keeps at most its earliest 300 programmes, and a programme whose
    end is not after its start, or which lasts more than 24 hours, is dropped. Each rule
-   prints a counter at the end of a run.
+   prints a counter at the end of a run. The window is 36 h ahead because scheduled GitHub
+   runs are delayed by many hours (measured up to 26 h between runs).
 4. The workflow `.github/workflows/epg.yml` runs the generator on a schedule (every 2
    hours) in a read-only `generate` job, hands the file to a separate `publish` job
    through an artifact, and that job publishes it to the `epg-data` branch. The workflow

@@ -6,7 +6,7 @@ Compact EPG (epg.json) generator for the Roku IPTV player.
 - Streams a public XMLTV feed (epg.it999.ru).
 - Matches channels from channels.txt (playlist names, no token) against XMLTV
   channels by normalized name (no tvg-id).
-- Cuts a now-2h .. now+18h programme window and writes epg.json keyed by the
+- Cuts a now-2h .. now+36h programme window and writes epg.json keyed by the
   EXACT channel names from channels.txt (the Roku app needs no normalization —
   a plain epg[name] lookup).
 
@@ -31,7 +31,7 @@ from defusedxml.ElementTree import iterparse as safe_iterparse
 
 XMLTV_URL = "http://epg.it999.ru/epg.xml.gz"
 WINDOW_BEHIND = 2 * 3600     # 2 hours back
-WINDOW_AHEAD = 18 * 3600     # 18 hours ahead
+WINDOW_AHEAD = 36 * 3600     # 36 hours ahead (scheduled runs are hours late; see epg/README.md)
 HTTP_TIMEOUT = 180
 # The source is reachable only over plain HTTP (its HTTPS cert is expired and 301s to
 # http://epg.one). EPG is integrity-not-confidentiality data and the XML below is parsed
@@ -50,10 +50,11 @@ MIN_MATCH_RATIO = 0.40
 
 # Output bounds. The feed is third-party data fetched over plain HTTP and the file it
 # produces is downloaded and parsed on a television, so every dimension of it is capped
-# here rather than trusted. The healthy file is well under 1 MB; the workflow refuses to
-# publish anything over 3,000,000 bytes as a last line of defence if one of these breaks.
+# here rather than trusted. The healthy file is about 1.8 MB at the 36 h window (measured
+# 2026-12-04); the workflow refuses to publish anything over 3,000,000 bytes as a last line
+# of defence if one of these breaks.
 MAX_TITLE_CHARS = 120          # characters, not bytes (a Cyrillic title is 2 bytes a letter)
-MAX_PROGRAMMES_PER_CHANNEL = 80  # the earliest 80 inside the window are kept
+MAX_PROGRAMMES_PER_CHANNEL = 300  # the earliest 300 inside the 38 h window are kept; measured 2026-12-04: only 5 of 513 channels exceed it
 MAX_PROGRAMME_SPAN = 24 * 3600   # a programme longer than a day is a feed error
 
 # Counters for the bounds above, printed at the end of a run so a rule that suddenly drops
@@ -179,7 +180,7 @@ def parse_xmltv_time(t):
     """'20260716120000 +0300' -> utc epoch (int), or None if it cannot be parsed.
 
     Never raises. One bad timestamp in a 46 MB feed used to abort the entire run, and an
-    aborted run publishes nothing -- which after ~18 hours is a blank guide on the TV,
+    aborted run publishes nothing -- which after ~36 hours is a blank guide on the TV,
     the July 2026 outage. A dropped programme is strictly better than a dropped guide.
 
     The three failure kinds are counted separately because they mean different things:

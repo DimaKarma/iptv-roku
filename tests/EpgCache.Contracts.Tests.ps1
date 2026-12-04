@@ -43,7 +43,7 @@ Describe 'EPG cache contract' {
 #   * it was an architectural prohibition with no justification anywhere in the repo;
 #   * its regex was far wider than that intent -- `generated.*[<>]=?` also fires on
 #     merely reading the field defensively, e.g. `parsed.generated <> invalid`;
-#   * a discard-on-age cutoff is genuinely the wrong fix (the generator's now-2h..+18h
+#   * a discard-on-age cutoff is genuinely the wrong fix (the generator's now-2h..+36h
 #     window means a stale guide already renders blank), but the right fix -- showing
 #     the guide's age -- would have tripped the same rule. Leaving a trap that the
 #     current design only avoids by luck is worse than removing it on purpose.
