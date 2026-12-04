@@ -46,6 +46,10 @@ sub init()
     ' for an adult-group channel.
     m.resume = invalid
     m.resumeLogged = false
+    ' Reason text for the console when computeResume yields nothing; never a channel name.
+    m.resumeNote = ""
+    ' True when the launch load opens on Recent (switch off, Recent not empty).
+    m.openRecent = false
     ' True once the launch resume has been offered (played or not): later playlist
     ' results never compute one.
     m.resumeSpent = false
@@ -209,6 +213,8 @@ sub onPlaylistChange()
     ' (a renamed group), so every adult channel would look resumable. Disable instead.
     m.resume = invalid
     m.resumeLogged = false
+    m.resumeNote = ""
+    m.openRecent = false
     if adultCount < 1
         ClearLastChannel()
         m.resumeLogged = true
@@ -222,6 +228,8 @@ sub onPlaylistChange()
     if m.categoryList.content <> invalid and m.categoryList.content.getChildCount() > 1
         if m.resume <> invalid
             m.categoryList.jumpToItem = m.resume.cat
+        else if m.openRecent and m.categoryList.content.getChildCount() > 2
+            m.categoryList.jumpToItem = 2
         else
             m.categoryList.jumpToItem = 1
         end if
@@ -234,11 +242,27 @@ end sub
 sub computeResume()
     m.resume = invalid
     if m.resumeSpent then return
-    if not IsResumeEnabled() then return
+    if not IsResumeEnabled()
+        ' Switch off at launch: open on Recent (index 2) when it holds anything, else
+        ' Favorites as before. Nothing is played and nothing is written.
+        recents = LoadRecents()
+        if recents <> invalid and recents.Count() > 0
+            m.openRecent = true
+            m.resumeNote = "off: opening Recent"
+        else
+            m.resumeNote = "off: Recent is empty"
+        end if
+        return
+    end if
     name = LoadLastChannel()
-    if name = "" then return
+    if name = ""
+        m.resumeNote = "none: nothing stored"
+        return
+    end if
     ' Refuse, and forget the name, when ANY channel of that name is in the adult group;
     ' this does not rely on the purge having succeeded.
+    ' Every return below this point is "not found, not allowed or not in a list".
+    m.resumeNote = "none: not found or not allowed"
     if m.res <> invalid and m.res.channels <> invalid
         for each c in m.res.channels
             if c.name = name and IsAdultGroup(c.group)
@@ -277,7 +301,9 @@ sub onResumeCommand()
     m.resume = invalid
     m.resumeSpent = true
     if r = invalid
-        if not m.resumeLogged then print "[RESUME] none"
+        if not m.resumeLogged
+            if m.resumeNote <> "" then print "[RESUME] " + m.resumeNote else print "[RESUME] none"
+        end if
         m.resumeLogged = true
         return
     end if
@@ -294,7 +320,7 @@ sub onResumeCommand()
     if idx >= 0 then ch = m.currentChannels[idx]
     ' Final gate, on the entry that is actually handed to the player.
     if ch = invalid or ch.name <> r.name or ch.compatible <> true or IsAdultGroup(ch.group)
-        print "[RESUME] none"
+        print "[RESUME] none: not found or not allowed"
         return
     end if
     m.gridFocusMemory[r.cat.ToStr()] = idx

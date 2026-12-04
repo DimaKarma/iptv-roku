@@ -1235,3 +1235,52 @@ Describe 'Reconnect audit fixes (1.4.0)' {
         ($iCancel -lt $iEmpty) | Should Be $true
     }
 }
+
+Describe 'Launch opens on Recent when Resume is off (1.4.0)' {
+    It 'computeResume opens Recent only when the switch is off AND Recent is non-empty, after the spent guard' {
+        $compute = Get-BrsCode (Get-BrsBody (Get-Content -Raw $channelsBrs) 'sub computeResume\(\)')
+        $compute.Length -gt 300 | Should Be $true
+        $iSpent = $compute.IndexOf('if m.resumeSpent then return')
+        $iOff = [regex]::Match($compute, 'if not IsResumeEnabled\(\)').Index
+        $iSpent | Should BeGreaterThan 0
+        $iOff | Should BeGreaterThan 0
+        ($iSpent -lt $iOff) | Should Be $true
+        $compute | Should Match '(?s)if not IsResumeEnabled\(\)\s+recents = LoadRecents\(\).*?if recents <> invalid and recents\.Count\(\) > 0\s+m\.openRecent = true.*?else.*?off: Recent is empty.*?return\s+end if'
+        # the flag is raised in exactly one place, and only inside the off branch
+        ([regex]::Matches((Get-BrsCode (Get-Content -Raw $channelsBrs)), 'm\.openRecent = true')).Count | Should Be 1
+    }
+
+    It 'onPlaylistChange jumps the rail to index 2 for openRecent, between the resume jump and Favorites' {
+        $change = Get-BrsCode (Get-BrsBody (Get-Content -Raw $channelsBrs) 'sub onPlaylistChange\(\)')
+        $change | Should Match '(?s)jumpToItem = m\.resume\.cat\s+else if m\.openRecent and m\.categoryList\.content\.getChildCount\(\) > 2\s+m\.categoryList\.jumpToItem = 2\s+else\s+m\.categoryList\.jumpToItem = 1'
+        $change | Should Match '(?s)m\.openRecent = false.*?computeResume\(\)'
+    }
+
+    It 'the launch-recent branch never starts playback and adds no write' {
+        $compute = Get-BrsCode (Get-BrsBody (Get-Content -Raw $channelsBrs) 'sub computeResume\(\)')
+        $off = [regex]::Match($compute, '(?s)if not IsResumeEnabled\(\).*?\r?\n    end if').Value
+        $off.Length -gt 150 | Should Be $true
+        $off | Should Not Match 'playRequest'
+        $off | Should Not Match 'Save|Clear|Write|Flush|Delete'
+        ([regex]::Matches((Get-BrsCode (Get-BrsBody (Get-Content -Raw $channelsBrs) 'sub onResumeCommand\(\)')), 'playRequest')).Count | Should Be 1
+    }
+
+    It 'the [RESUME] off and none lines are literals and carry no channel name' {
+        $raw = Get-Content -Raw $channelsBrs
+        $code = Get-BrsCode $raw
+        foreach ($note in 'off: opening Recent', 'off: Recent is empty', 'none: nothing stored', 'none: not found or not allowed') {
+            ([regex]::Matches($code, 'm\.resumeNote = "' + [regex]::Escape($note) + '"')).Count -ge 1 | Should Be $true
+        }
+        $cmd = Get-BrsCode (Get-BrsBody $raw 'sub onResumeCommand\(\)')
+        $cmd | Should Match 'print "\[RESUME\] " [+] m\.resumeNote'
+        $cmd | Should Match 'print "\[RESUME\] none: not found or not allowed"'
+        # no RESUME print in the resume path concatenates anything but the note, the cat and the index
+        $resumeLines = @($cmd -split '\r?\n' | Where-Object { $_ -match 'print "\[RESUME\]' })
+        $resumeLines.Count -ge 3 | Should Be $true
+        foreach ($line in $resumeLines) {
+            $rest = $line -replace '"[^"]*"', ''
+            foreach ($ok in 'print', 'if', 'then', 'else', 'm.resumeNote', 'r.cat.ToStr()', 'idx.ToStr()', '<>', '+') { $rest = $rest.Replace($ok, '') }
+            $rest.Trim() | Should Be ''
+        }
+    }
+}
