@@ -1,5 +1,34 @@
 ' PlayerScreen
+
+' The reconnect numbers, in ONE place. BrightScript has no constants, so this is a function
+' returning an AA literal: init caches it in m.lim and every sub reads m.lim.NAME, and the
+' contract tests read the same literal from this text. Change a number here and nowhere else.
+'   STALL_NEW       first buffering of an explicit start (zap, Retry, Replay, selection)
+'   STALL_REBUFFER  buffering after the channel had been playing
+'   STALL_RESTART   first buffering of an automatic restart
+'   BACKOFF         seconds to wait before automatic restart 1, 2, 3
+'   BUDGET_PLAYED   automatic restarts for a channel that has played
+'   BUDGET_NEW      automatic restarts for a channel that never played
+'   STABLE_SEC      continuous playing that refills the budget
+'   CAP_COUNT / CAP_WINDOW   hard cap: at most CAP_COUNT restarts in CAP_WINDOW seconds
+'   NEVER           the deadline of a timer that is not armed (a disarm stores it)
+function playerLimits() as object
+    return {
+        STALL_NEW: 15.0,
+        STALL_REBUFFER: 10.0,
+        STALL_RESTART: 10.0,
+        BACKOFF: [1.0, 2.0, 3.0],
+        BUDGET_PLAYED: 3,
+        BUDGET_NEW: 1,
+        STABLE_SEC: 60.0,
+        CAP_COUNT: 8,
+        CAP_WINDOW: 1800.0,
+        NEVER: 1000000000.0
+    }
+end function
+
 sub init()
+    m.lim = playerLimits()
     m.video = m.top.findNode("video")
     m.spinner = m.top.findNode("spinner")
     m.spinnerAnim = m.top.findNode("playSpinnerAnim")
@@ -28,6 +57,8 @@ sub init()
     m.okTimer = m.top.findNode("okTimer")
     m.stallTimer = m.top.findNode("stallTimer")
     m.recentTimer = m.top.findNode("recentTimer")
+    m.reconnectTimer = m.top.findNode("reconnectTimer")
+    m.stableTimer = m.top.findNode("stableTimer")
     
     m.zapLine2 = m.top.findNode("zapLine2")
     m.zapUntil = m.top.findNode("zapUntil")
@@ -45,6 +76,8 @@ sub init()
     m.okTimer.observeField("fire", "onOkLongPress")
     m.stallTimer.observeField("fire", "onStallTimeout")
     m.recentTimer.observeField("fire", "onRecentTimer")
+    m.reconnectTimer.observeField("fire", "onReconnectTimer")
+    m.stableTimer.observeField("fire", "onStableTimer")
     
     m.zapperGrid.observeField("itemSelected", "onZapperSelected")
     m.zapperGrid.observeField("itemFocused", "onZapperFocused")
@@ -64,6 +97,28 @@ sub init()
     ' False once the player was left. A late `error` or `finished` from the stopped video
     ' must not open the dialog and take focus from the screen that now has it.
     m.active = false
+    
+    ' Automatic reconnect (1.4.0). autoRetriesLeft: written by init, playIndex, the first
+    ' `playing` after an explicit start, onStableTimer and the decrement in onIncident, and
+    ' nowhere else (restartCurrent never writes it). playedSinceStart: a `playing` was seen
+    ' since the last playIndex. incidentOpen: an incident is being handled. reconnectPending:
+    ' a restart is scheduled and its timer is armed. reconnectCaption: the text shown while
+    ' reconnecting. reconnectStamps: Uptime(0) of each automatic restart (the hard cap).
+    ' The three deadlines are Uptime(0) values so that a Timer fire that was already queued
+    ' when its timer was stopped can be recognised as stale and ignored.
+    m.autoRetriesLeft = 0
+    m.playedSinceStart = false
+    m.incidentOpen = false
+    m.reconnectPending = false
+    m.reconnectCaption = ""
+    m.reconnectStamps = []
+    m.reconnectAttempt = 0
+    m.awaitingOk = false
+    m.rebufferStart = 0
+    m.lastState = ""
+    m.stallDeadline = m.lim.NEVER
+    m.stableDeadline = m.lim.NEVER
+    m.reconnectDeadline = m.lim.NEVER
     
     m.errorOptions.observeField("itemSelected", "onErrorOptionSelected")
     
@@ -108,6 +163,9 @@ sub onPlayCommand()
     m.cameByReplay = false
     m.replayJump = false
     m.currentIndex = -1
+    ' Before the empty-playlist return: a restart scheduled for the old playlist must not
+    ' fire into this one.
+    cancelReconnect()
     if m.top.playlist = invalid or m.top.playlist.Count() = 0 then return
     idx = m.top.startIndex
     if idx = invalid or idx < 0 or idx >= m.top.playlist.Count() then idx = 0
@@ -170,7 +228,17 @@ sub playIndex(idx as integer)
     else
         m.recentName = channel.name
     end if
-    armStallWatchdog(20.0)
+    ' An explicit start: a fresh budget, a fresh hard-cap window, nothing pending.
+    cancelReconnect()
+    disarmStableTimer()
+    m.incidentOpen = false
+    m.playedSinceStart = false
+    m.autoRetriesLeft = m.lim.BUDGET_NEW
+    m.reconnectCaption = ""
+    m.reconnectStamps = []
+    m.awaitingOk = false
+    m.rebufferStart = 0
+    armStallWatchdog(m.lim.STALL_NEW)
     
     m.errorDialog.visible = false
     
@@ -191,41 +259,251 @@ end sub
 
 sub onVideoStateChange()
     state = m.video.state
+    prev = m.lastState
+    m.lastState = state
+    ' Not after exitPlayer wrote "off": the `stopped` that follows it must not overwrite it.
+    if m.active then m.global.playerState = state
+    ' Only `playing` keeps the stable timer running.
+    if state <> "playing" then disarmStableTimer()
+    ' `stopped` and `paused` are NEVER incidents: a stop that the OS or this file asked for
+    ' must not be undone by the reconnect logic, and a pause is the viewer's own act. They
+    ' have no branch below on purpose.
     if state = "buffering"
         m.spinner.visible = true
         m.spinnerAnim.control = "start"
         m.loadingLabel.visible = true
-        if m.currentIndex >= 0 and m.top.playlist <> invalid
+        if m.reconnectCaption <> ""
+            m.loadingLabel.text = m.reconnectCaption
+        else if m.currentIndex >= 0 and m.top.playlist <> invalid
             m.loadingLabel.text = "Loading: " + m.top.playlist[m.currentIndex].name
         else
             m.loadingLabel.text = "Loading…"
         end if
-        ' A buffering AFTER playing restarts the watchdog at 30 s. The first buffering of
-        ' a new channel keeps the 20 s one that playIndex armed.
-        if m.hasPlayed then armStallWatchdog(30.0)
+        ' While a restart is pending or an incident is being handled the video is stopped
+        ' on purpose; a buffering seen then must not arm a watchdog of its own.
+        if m.reconnectPending or m.incidentOpen then return
+        ' A buffering that follows playing is timed, to tune STALL_REBUFFER later.
+        if m.hasPlayed and prev = "playing" then m.rebufferStart = Uptime(0)
+        ' A buffering AFTER playing restarts the watchdog at the shorter rebuffer limit. The
+        ' first buffering of a new channel keeps the one playIndex armed (STALL_NEW), and the
+        ' first of an automatic restart the one restartCurrent armed (STALL_RESTART).
+        if m.hasPlayed then armStallWatchdog(m.lim.STALL_REBUFFER)
     else if state = "playing"
         m.spinner.visible = false
         m.spinnerAnim.control = "stop"
         m.loadingLabel.visible = false
+        m.reconnectCaption = ""
         disarmStallWatchdog()
         m.hasPlayed = true
+        if m.rebufferStart > 0
+            print "[PLAY] rebuffer ms="; Int((Uptime(0) - m.rebufferStart) * 1000).ToStr()
+            m.rebufferStart = 0
+        end if
+        if m.awaitingOk
+            m.awaitingOk = false
+            print "[PLAY] reconnect ok attempt="; m.reconnectAttempt.ToStr()
+        end if
+        ' The first `playing` after an explicit start lifts the budget from the new-channel
+        ' value to the played value, once.
+        if not m.playedSinceStart
+            m.playedSinceStart = true
+            m.autoRetriesLeft = m.lim.BUDGET_PLAYED
+        end if
+        armStableTimer()
         if m.recentPending
             m.recentPending = false
             armRecentTimer()
         end if
     else if state = "error"
-        failPlayback("Couldn't play this stream.")
+        onIncident("error")
     else if state = "finished"
         ' A `finished` from the OUTGOING stream can land after playIndex started the next
         ' one. Until the current stream has reached `playing` it is not ours to act on.
         if not m.hasPlayed then return
         ' A live stream that ends is a failure from the viewer's side.
-        failPlayback("The stream ended.")
+        onIncident("finished")
     end if
 end sub
 
-' Common tail of `error`, `finished` and a watchdog fire: nothing may fire later for
-' this channel, the spinner goes, the dialog opens.
+' The one place a playback failure is handled: a hard error, a stream that ended after it
+' had played, or a watchdog fire. It either schedules an automatic restart of the channel
+' that is ALREADY on screen (never another one) or, when the budget or the hard cap is
+' spent, opens the dialog exactly as before.
+sub onIncident(kind as string)
+    if not m.active then return
+    if m.incidentOpen then return
+    if m.reconnectPending then return
+    m.incidentOpen = true
+    disarmStallWatchdog()
+    disarmStableTimer()
+    m.rebufferStart = 0
+    played = 0
+    if m.hasPlayed then played = 1
+    code = 0
+    ec = m.video.errorCode
+    if ec <> invalid then code = ec
+    print "[PLAY] incident kind="; kind; " played="; played.ToStr(); " left="; m.autoRetriesLeft.ToStr(); " code="; code.ToStr()
+    if m.autoRetriesLeft > 0 and restartsInWindow() < m.lim.CAP_COUNT
+        total = m.lim.BUDGET_NEW
+        if m.playedSinceStart then total = m.lim.BUDGET_PLAYED
+        m.autoRetriesLeft = m.autoRetriesLeft - 1
+        attempt = total - m.autoRetriesLeft
+        if attempt < 1 then attempt = 1
+        m.reconnectAttempt = attempt
+        slot = attempt - 1
+        if slot > m.lim.BACKOFF.Count() - 1 then slot = m.lim.BACKOFF.Count() - 1
+        m.reconnectCaption = "Reconnecting... (" + attempt.ToStr() + "/" + total.ToStr() + ")"
+        m.reconnectPending = true
+        ' The failure tail used to disarm the Recent timer, and so must this branch: a
+        ' stream that dies 7 to 10 s after its first playing must not be pushed to Recent
+        ' or saved as the resume channel during the back-off. restartCurrent applies the
+        ' same two lines again and is the authoritative one (it runs last, right before the
+        ' next playing consults the flag); recentName is left alone (invalid for an adult
+        ' channel).
+        m.recentTimer.control = "stop"
+        m.recentPending = not m.prevQualified
+        ' The failure tail used to hide these; here the viewer must keep seeing them.
+        m.spinner.visible = true
+        m.spinnerAnim.control = "start"
+        m.loadingLabel.text = m.reconnectCaption
+        m.loadingLabel.visible = true
+        armReconnectTimer(m.lim.BACKOFF[slot])
+    else
+        print "[PLAY] gave up"
+        if kind = "finished"
+            failPlayback("The stream ended.")
+        else if kind = "stall"
+            failPlayback("Stream is not responding.")
+        else
+            failPlayback("Couldn't play this stream.")
+        end if
+    end if
+end sub
+
+' Restarts in the last CAP_WINDOW seconds; also drops the stamps that aged out.
+function restartsInWindow() as integer
+    now = Uptime(0)
+    kept = []
+    for each st in m.reconnectStamps
+        if now - st < m.lim.CAP_WINDOW then kept.Push(st)
+    end for
+    m.reconnectStamps = kept
+    return kept.Count()
+end function
+
+' Back-off elapsed. A fire that was already queued when the timer was stopped (the viewer
+' zapped away, or another incident re-armed it) fails one of the three checks and does
+' nothing.
+sub onReconnectTimer()
+    if not m.active or not m.reconnectPending then return
+    if m.reconnectDeadline >= m.lim.NEVER then return
+    if Uptime(0) < m.reconnectDeadline - 0.25
+        rearmUntil(m.reconnectTimer, m.reconnectDeadline)
+        return
+    end if
+    restartCurrent()
+end sub
+
+' Restarts the channel that is ALREADY playing, and nothing else. It is deliberately not
+' playIndex(m.currentIndex): playIndex rewrites the Replay bookkeeping, the resume channel
+' and the budget, and an automatic restart must change none of them. It returns at once
+' when the player is not active and it never makes the player active.
+sub restartCurrent()
+    if not m.active then return
+    if m.top.playlist = invalid then return
+    if m.currentIndex < 0 or m.currentIndex >= m.top.playlist.Count() then return
+    channel = m.top.playlist[m.currentIndex]
+    if channel = invalid then return
+
+    node = CreateObject("roSGNode", "ContentNode")
+    node.title = channel.name
+    node.url = channel.url
+    node.streamFormat = "hls"
+
+    ' ALL the state first, the play command LAST: should the platform deliver a state
+    ' change synchronously, the observer must already see an armed watchdog, a cleared
+    ' incident and no pending restart, or the state would be swallowed.
+    m.hasPlayed = false
+    armStallWatchdog(m.lim.STALL_RESTART)
+    m.incidentOpen = false
+    m.reconnectPending = false
+    m.awaitingOk = true
+    m.reconnectStamps.Push(Uptime(0))
+    ' Recent: a channel that already played 10 s was recorded; one that did not will be
+    ' recorded by the next `playing`, under the name playIndex captured (invalid for an
+    ' adult channel, so nothing is written for it).
+    m.recentTimer.control = "stop"
+    if m.prevQualified
+        m.recentPending = false
+    else
+        m.recentPending = true
+    end if
+    m.video.content = node
+    m.video.control = "play"
+end sub
+
+' Why the three timer handlers re-arm instead of just returning when a fire looks early:
+' Uptime() is a single-precision Float of seconds since the TV booted. On a set that stays
+' on for weeks the spacing of representable values grows to 0.25 s and then 0.5 s, so an
+' ON-TIME fire can read as before its deadline, and a Timer that does not repeat would
+' never fire again (a spinner for ever, every later incident ignored). So an early-looking
+' fire restarts the SAME timer for the time that is left (never less than 0.3 s) and
+' returns; a real fire therefore always lands, at most a fraction of a second late. A
+' genuinely stale fire is still harmless: after a disarm the deadline is NEVER and the
+' handler returns, and after a re-arm the restart just lands on the new deadline. The
+' deadline itself is not touched here.
+sub rearmUntil(timer as object, deadline as float)
+    secs = deadline - Uptime(0)
+    if secs < 0.3 then secs = 0.3
+    timer.control = "stop"
+    timer.duration = secs
+    timer.control = "start"
+end sub
+
+' Cancels a scheduled restart. Called by what STARTS something (playIndex, exitPlayer) and
+' by the dialog; never by opening the zapper, the OK overlay, long-OK or `*`.
+sub cancelReconnect()
+    m.reconnectTimer.control = "stop"
+    m.reconnectPending = false
+    m.reconnectDeadline = m.lim.NEVER
+end sub
+
+' Stop, set, start: assigning duration to a running timer is unreliable.
+sub armReconnectTimer(seconds as float)
+    m.reconnectTimer.control = "stop"
+    m.reconnectTimer.duration = seconds
+    m.reconnectDeadline = Uptime(0) + seconds
+    m.reconnectTimer.control = "start"
+end sub
+
+sub armStableTimer()
+    m.stableTimer.control = "stop"
+    m.stableTimer.duration = m.lim.STABLE_SEC
+    m.stableDeadline = Uptime(0) + m.lim.STABLE_SEC
+    m.stableTimer.control = "start"
+end sub
+
+' A disarmed deadline is "never", not 0: a stale fire compares against it and 0 would pass.
+sub disarmStableTimer()
+    m.stableTimer.control = "stop"
+    m.stableDeadline = m.lim.NEVER
+end sub
+
+' The channel has been playing STABLE_SEC without a break: the budget is full again.
+sub onStableTimer()
+    if not m.active then return
+    if m.video.state <> "playing" then return
+    if m.stableDeadline >= m.lim.NEVER then return
+    if Uptime(0) < m.stableDeadline - 0.25
+        rearmUntil(m.stableTimer, m.stableDeadline)
+        return
+    end if
+    m.autoRetriesLeft = m.lim.BUDGET_PLAYED
+    print "[PLAY] stable"
+end sub
+
+' Common tail of a spent budget: nothing may fire later for this channel, the spinner goes,
+' the dialog opens. Called from onIncident's no-budget branch only.
 sub failPlayback(reason as string)
     if not m.active then return
     disarmStallWatchdog()
@@ -237,22 +515,32 @@ sub failPlayback(reason as string)
 end sub
 
 ' (Re)start the stall watchdog. Stop, set, start: assigning duration to a running timer
-' is unreliable (see showMiniBanner).
+' is unreliable (see showMiniBanner). The deadline is what a queued stale fire is checked
+' against.
 sub armStallWatchdog(seconds as float)
     m.stallTimer.control = "stop"
     m.stallTimer.duration = seconds
+    m.stallDeadline = Uptime(0) + seconds
     m.stallTimer.control = "start"
 end sub
 
+' A disarmed deadline is "never", not 0, so that a fire queued before the stop is ignored.
 sub disarmStallWatchdog()
     m.stallTimer.control = "stop"
+    m.stallDeadline = m.lim.NEVER
 end sub
 
-' The stream never reached `playing` in time (or stalled after it): stop it, then the
-' same dialog as a hard error.
+' The stream never reached `playing` in time (or stalled after it): stop it, then handle it
+' as an incident. A stale fire (the watchdog was re-armed or disarmed meanwhile) does nothing.
 sub onStallTimeout()
+    if not m.active then return
+    if m.stallDeadline >= m.lim.NEVER then return
+    if Uptime(0) < m.stallDeadline - 0.25
+        rearmUntil(m.stallTimer, m.stallDeadline)
+        return
+    end if
     m.video.control = "stop"
-    failPlayback("Stream is not responding.")
+    onIncident("stall")
 end sub
 
 sub armRecentTimer()
@@ -322,6 +610,8 @@ sub showErrorDialog(reason as string)
     m.okArmed = false
     ' The dialog is about to take focus, so nothing else may be holding it or running.
     disarmStallWatchdog()
+    disarmStableTimer()
+    cancelReconnect()
     ' The zapper panel can be open (select a dead channel in it, wait, and its 5 s timer
     ' used to take the focus back from this list). closeZapper() BEFORE the dialog takes
     ' focus, never after: it ends in focusPlayer(), which would steal it.
@@ -590,6 +880,8 @@ sub exitPlayer()
     m.okTimer.control = "stop"
     m.okArmed = false
     disarmStallWatchdog()
+    disarmStableTimer()
+    cancelReconnect()
     disarmRecentTimer()
     m.hasPlayed = false
     m.prevIndex = -1
@@ -597,6 +889,7 @@ sub exitPlayer()
     m.cameByReplay = false
     m.replayJump = false
     m.active = false
+    m.global.playerState = "off"
     m.video.control = "stop"
     m.errorDialog.visible = false
     m.top.exitRequested = not m.top.exitRequested
@@ -678,6 +971,7 @@ sub onZapperSelected()
 end sub
 
 function onKeyEvent(key as string, press as boolean) as boolean
+    if press then m.global.lastKeySec = m.global.nowSec
     handled = false
     if m.zapperPanel.visible
         if press

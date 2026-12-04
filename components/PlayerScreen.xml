@@ -179,12 +179,16 @@
         <Timer id="toastTimer" duration="2.5" repeat="false" />
         <Timer id="clockTimer" duration="30.0" repeat="true" />
         <Timer id="okTimer" duration="0.8" repeat="false" />
-        <!-- stallTimer: stall watchdog, (re)started by armStallWatchdog (20 s from a new
-             channel, 30 s after a buffering that follows playing). recentTimer: Recent is
-             written 10 s after playback really starts. Both are driven only through the
-             arm/disarm subs in PlayerScreen.brs. -->
-        <Timer id="stallTimer" duration="20.0" repeat="false" />
+        <!-- stallTimer: stall watchdog, (re)started by armStallWatchdog; its length comes
+             from the limits function in PlayerScreen.brs. recentTimer: Recent is written
+             10 s after playback really starts. reconnectTimer: the back-off before an
+             automatic restart. stableTimer: continuous playing that refills the reconnect
+             budget. All are driven only through the arm/disarm subs in PlayerScreen.brs, and
+             the durations here are placeholders that every arm overwrites. -->
+        <Timer id="stallTimer" duration="15.0" repeat="false" />
         <Timer id="recentTimer" duration="10.0" repeat="false" />
+        <Timer id="reconnectTimer" duration="1.0" repeat="false" />
+        <Timer id="stableTimer" duration="60.0" repeat="false" />
         
         <!-- Zapper panel (vertical list on the right) -->
         <Rectangle id="zapperPanel"

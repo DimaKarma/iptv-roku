@@ -16,6 +16,7 @@ $channelsBrs = Join-Path $projectRoot 'components\ChannelsScreen.brs'
 $mainBrs = Join-Path $projectRoot 'components\MainScene.brs'
 $cardBrs = Join-Path $projectRoot 'components\ChannelCard.brs'
 $storeBrs = Join-Path $projectRoot 'source\ChannelStore.brs'
+$entryBrs = Join-Path $projectRoot 'source\main.brs'
 
 # Source text with the BrightScript comments removed, so a comment that names a function
 # cannot satisfy or break a test that is about the code.
@@ -24,6 +25,18 @@ function Get-BrsCode([string]$text) {
 }
 function Get-BrsBody([string]$text, [string]$signature) {
     return [regex]::Match($text, '(?s)' + $signature + '.*?\r?\nend (sub|function)').Value
+}
+# name -> body of every sub/function in (comment-stripped) code
+function Get-BrsSubBodies([string]$text) {
+    $map = @{}
+    foreach ($x in [regex]::Matches($text, '(?ms)^(sub|function)\s+(\w+)\(.*?^end (sub|function)')) { $map[$x.Groups[2].Value] = $x.Value }
+    return $map
+}
+# one value of the playerLimits() literal in PlayerScreen.brs, as written
+function Get-PlayerLimit([string]$name) {
+    $src = Get-Content -Raw $playerBrs
+    $fn = [regex]::Match($src, '(?s)function playerLimits\(\) as object.*?\r?\nend function').Value
+    return [regex]::Match($fn, '(?m)^\s*' + $name + ':\s*(.+?),?\s*$').Groups[1].Value
 }
 
 Describe 'PlaylistTask contract (W1-2, W1-9)' {
@@ -152,22 +165,22 @@ Describe 'Player timers (W1-7, W1-8) and focus order (W1-6)' {
         foreach ($name in 'armStallWatchdog', 'disarmStallWatchdog', 'armRecentTimer', 'disarmRecentTimer') {
             ([regex]::Matches($src, "sub $name\(")).Count | Should Be 1
         }
-        # playIndex arms the 20 s watchdog and re-arms nothing else
+        # playIndex arms the STALL_NEW watchdog and re-arms nothing else
         $play = [regex]::Match($src, '(?s)sub playIndex\(idx as integer\).*?\r?\nend sub').Value
-        $play | Should Match 'armStallWatchdog\(20\.0\)'
+        $play | Should Match 'armStallWatchdog\(m\.lim\.STALL_NEW\)'
         $play | Should Match 'disarmRecentTimer\(\)'
         $play | Should Not Match 'PushRecent'
-        # playing disarms the watchdog and arms the recent timer; buffering after playing re-arms at 30 s
+        # playing disarms the watchdog and arms the recent timer; buffering after playing re-arms at STALL_REBUFFER
         $state = [regex]::Match($src, '(?s)sub onVideoStateChange\(\).*?\r?\nend sub').Value
-        $state | Should Match 'if m\.hasPlayed then armStallWatchdog\(30\.0\)'
+        $state | Should Match 'if m\.hasPlayed then armStallWatchdog\(m\.lim\.STALL_REBUFFER\)'
         $state | Should Match '(?s)state = "playing".*?disarmStallWatchdog\(\).*?armRecentTimer\(\)'
         $state | Should Match 'state = "finished"'
         # exit stops both
         $exit = [regex]::Match($src, '(?s)sub exitPlayer\(\).*?\r?\nend sub').Value
         $exit | Should Match 'disarmStallWatchdog\(\)'
         $exit | Should Match 'disarmRecentTimer\(\)'
-        # the fire handler stops the video before the dialog
-        $src | Should Match '(?s)sub onStallTimeout\(\)\s+m\.video\.control = "stop"\s+failPlayback\('
+        # the fire handler checks active and its deadline, stops the video, then raises an incident
+        $src | Should Match '(?s)sub onStallTimeout\(\)\s+if not m\.active then return\s+if m\.stallDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.stallDeadline - 0\.25\s+rearmUntil\(m\.stallTimer, m\.stallDeadline\)\s+return\s+end if\s+m\.video\.control = "stop"\s+onIncident\("stall"\)'
         # the dialog stops the watchdog
         $dlg = [regex]::Match($src, '(?s)sub showErrorDialog\(reason as string\).*?\r?\nend sub').Value
         $dlg | Should Match 'disarmStallWatchdog\(\)'
@@ -738,10 +751,12 @@ Describe 'Previous channel on Replay, guide read once, version (1.3.0)' {
         $key | Should Not Match '"right"[^\r\n]*\r?\n\s*openZapper\(\)'
     }
 
-    It 'the About version literal is 1.3.1' {
-        (Get-Content -Raw $settingsBrs) | Should Match '(?m)^\s*appVersion = "1\.3\.1"\s*$'
-        (Get-Content -Raw (Join-Path $projectRoot 'manifest')) | Should Match '(?m)^minor_version=3\s*$'
-        (Get-Content -Raw (Join-Path $projectRoot 'manifest')) | Should Match '(?m)^build_version=1\s*$'
+    It 'the About version literal is 1.4.0 and the build date is 2026-12-04' {
+        (Get-Content -Raw $settingsBrs) | Should Match '(?m)^\s*appVersion = "1\.4\.0"\s*$'
+        (Get-Content -Raw $settingsBrs) | Should Match '(?m)^\s*buildDate = "2026-12-04"\s*$'
+        (Get-Content -Raw (Join-Path $projectRoot 'manifest')) | Should Match '(?m)^major_version=1\s*$'
+        (Get-Content -Raw (Join-Path $projectRoot 'manifest')) | Should Match '(?m)^minor_version=4\s*$'
+        (Get-Content -Raw (Join-Path $projectRoot 'manifest')) | Should Match '(?m)^build_version=0\s*$'
     }
 }
 
@@ -856,5 +871,367 @@ Describe 'Search key routing survives a press that moves focus away (1.3.1)' {
         ([regex]::Matches($code, 'activateKey\(\)')).Count | Should Be 2      # the definition and the one call
         (Get-BrsBody $code 'function onKeysKey\(key as string\) as boolean') | Should Match 'activateKey\(\)'
         (Get-BrsBody $code 'function onGridKey\(key as string\) as boolean') | Should Not Match 'activateKey|typeChar'
+    }
+}
+
+Describe 'Automatic reconnect (1.4.0)' {
+    It 'the limits are one literal with the specified numbers' {
+        $raw = Get-Content -Raw $playerBrs
+        ([regex]::Matches($raw, 'function playerLimits\(\)')).Count | Should Be 1
+        $expect = [ordered]@{ STALL_NEW = '15.0'; STALL_REBUFFER = '10.0'; STALL_RESTART = '10.0'; BUDGET_PLAYED = '3'; BUDGET_NEW = '1'; STABLE_SEC = '60.0'; CAP_COUNT = '8'; CAP_WINDOW = '1800.0'; BACKOFF = '[1.0, 2.0, 3.0]'; NEVER = '1000000000.0' }
+        $bad = @()
+        foreach ($k in $expect.Keys) { if ((Get-PlayerLimit $k) -ne $expect[$k]) { $bad += ($k + '=' + (Get-PlayerLimit $k)) } }
+        ($bad -join ';') | Should Be ''
+    }
+
+    It 'every watchdog arm reads a named limit, never a literal, and the file has no roTimespan' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $subs = Get-BrsSubBodies $code
+        $calls = @([regex]::Matches($code, '(?<!sub )(?<![A-Za-z])armStallWatchdog\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value.Trim() } | Sort-Object)
+        ($calls -join ',') | Should Be 'm.lim.STALL_NEW,m.lim.STALL_REBUFFER,m.lim.STALL_RESTART'
+        $subs['playIndex'] | Should Match 'armStallWatchdog\(m\.lim\.STALL_NEW\)'
+        $subs['onVideoStateChange'] | Should Match 'if m\.hasPlayed then armStallWatchdog\(m\.lim\.STALL_REBUFFER\)'
+        $subs['restartCurrent'] | Should Match 'armStallWatchdog\(m\.lim\.STALL_RESTART\)'
+        $code | Should Not Match 'roTimespan'
+        $subs['init'] | Should Match 'm\.lim = playerLimits\(\)'
+    }
+
+    It 'onStallTimeout acts only when active and its deadline passed, stops the video, then raises a stall incident' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $b = $subs['onStallTimeout']
+        $b | Should Match '(?s)^sub onStallTimeout\(\)\s+if not m\.active then return\s+if m\.stallDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.stallDeadline - 0\.25\s+rearmUntil\(m\.stallTimer, m\.stallDeadline\)\s+return\s+end if\s+m\.video\.control = "stop"\s+onIncident\("stall"\)\s+end sub'
+        $b | Should Not Match 'failPlayback'
+    }
+
+    It 'onIncident returns early when inactive, already open or already pending, before it changes anything' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['onIncident'] | Should Match '(?s)^sub onIncident\(kind as string\)\s+if not m\.active then return\s+if m\.incidentOpen then return\s+if m\.reconnectPending then return\s+m\.incidentOpen = true'
+    }
+
+    It 'the error dialog is reachable only from the no-budget branch of onIncident' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $subs = Get-BrsSubBodies $code
+        $b = $subs['onIncident']
+        $iBudget = $b.IndexOf('if m.autoRetriesLeft > 0 and restartsInWindow() < m.lim.CAP_COUNT')
+        $iGaveUp = $b.IndexOf('print "[PLAY] gave up"')
+        $iFirst = $b.IndexOf('failPlayback(')
+        $iBudget | Should BeGreaterThan 0
+        ($iBudget -lt $iGaveUp) | Should Be $true
+        ($iGaveUp -lt $iFirst) | Should Be $true
+        ([regex]::Matches($b, 'failPlayback\(')).Count | Should Be 3
+        ([regex]::Matches($code, '(?<!sub )failPlayback\(')).Count | Should Be 3
+        ([regex]::Matches($code, '(?<!sub )showErrorDialog\(')).Count | Should Be 1
+        $subs['onVideoStateChange'] | Should Not Match 'failPlayback|showErrorDialog'
+    }
+
+    It 'stopped and paused are never incidents; onIncident has exactly the three call sites' {
+        $raw = Get-Content -Raw $playerBrs
+        $code = Get-BrsCode $raw
+        $state = (Get-BrsSubBodies $code)['onVideoStateChange']
+        $state | Should Not Match 'state = "stopped"'
+        $state | Should Not Match 'state = "paused"'
+        $raw | Should Match 'NEVER incidents'
+        $calls = @([regex]::Matches($code, '(?<!sub )onIncident\("(\w+)"\)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+        ($calls -join ',') | Should Be 'error,finished,stall'
+        $state | Should Match '(?s)else if state = "error"\s+onIncident\("error"\)'
+        $state | Should Match '(?s)if not m\.hasPlayed then return\s.*?onIncident\("finished"\)'
+    }
+
+    It 'restartCurrent starts with the active guard and a positive control of what it must contain' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $b = $subs['restartCurrent']
+        $lines = @($b -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $lines[0] | Should Be 'sub restartCurrent()'
+        $lines[1] | Should Be 'if not m.active then return'
+        $b.Contains('node.url = channel.url') | Should Be $true
+        foreach ($need in 'CreateObject("roSGNode", "ContentNode")', 'm.video.control = "play"', 'm.hasPlayed = false', 'armStallWatchdog(m.lim.STALL_RESTART)', 'm.incidentOpen = false', 'm.reconnectPending = false', 'm.reconnectStamps.Push(Uptime(0))') {
+            $b.Contains($need) | Should Be $true
+        }
+    }
+
+    It 'restartCurrent contains none of the tokens that would change the selection, Replay, Recent or the resume channel' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $b = $subs['restartCurrent']
+        $b.Contains('m.video.control = "play"') | Should Be $true
+        $b.Contains('m.reconnectStamps.Push(Uptime(0))') | Should Be $true
+        $hits = @()
+        foreach ($pat in 'm\.active\s*=(?!=)', 'm\.currentIndex\s*=(?!=)', 'prevIndex', 'prevQualified\s*=(?!=)', 'cameByReplay', 'replayJump', 'autoRetriesLeft', 'PushRecent', 'SaveLastChannel', 'ClearLastChannel', 'EpgFind', 'showMiniBanner', 'playIndex\(', 'zap', 'exitPlayer', 'showErrorDialog') {
+            if ($b -match $pat) { $hits += $pat }
+        }
+        ($hits -join ' | ') | Should Be ''
+    }
+
+    It 'restartCurrent keeps Recent pending only for a channel that has not yet qualified' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['restartCurrent'] | Should Match '(?s)if m\.prevQualified\s+m\.recentPending = false\s+else\s+m\.recentPending = true\s+end if'
+    }
+
+    It 'onReconnectTimer returns before restartCurrent unless active, pending and past its deadline, and never touches the video itself' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $b = $subs['onReconnectTimer']
+        $b | Should Match '(?s)^sub onReconnectTimer\(\)\s+if not m\.active or not m\.reconnectPending then return\s+if m\.reconnectDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.reconnectDeadline - 0\.25\s+rearmUntil\(m\.reconnectTimer, m\.reconnectDeadline\)\s+return\s+end if\s+restartCurrent\(\)\s+end sub'
+        $b | Should Not Match 'video\.control'
+    }
+
+    It 'autoRetriesLeft is assigned in exactly init, playIndex, the first playing, onStableTimer and the onIncident decrement' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $subs = Get-BrsSubBodies $code
+        $found = @()
+        foreach ($k in ($subs.Keys | Sort-Object)) {
+            $n = [regex]::Matches($subs[$k], 'm\.autoRetriesLeft\s*=(?!=)').Count
+            if ($n -gt 0) { $found += ($k + '=' + $n) }
+        }
+        ($found -join ',') | Should Be 'init=1,onIncident=1,onStableTimer=1,onVideoStateChange=1,playIndex=1'
+        ([regex]::Matches($code, 'm\.autoRetriesLeft\s*=(?!=)')).Count | Should Be 5
+    }
+
+    It 'each autoRetriesLeft write carries the specified value' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['playIndex'] | Should Match 'm\.autoRetriesLeft = m\.lim\.BUDGET_NEW'
+        $subs['onVideoStateChange'] | Should Match '(?s)if not m\.playedSinceStart\s+m\.playedSinceStart = true\s+m\.autoRetriesLeft = m\.lim\.BUDGET_PLAYED\s+end if'
+        $subs['onStableTimer'] | Should Match 'm\.autoRetriesLeft = m\.lim\.BUDGET_PLAYED'
+        $subs['onIncident'] | Should Match 'm\.autoRetriesLeft = m\.autoRetriesLeft - 1'
+        $subs['init'] | Should Match 'm\.autoRetriesLeft = 0'
+    }
+
+    It 'only what starts something cancels a pending reconnect: playIndex, exitPlayer and the dialog; never the zapper, overlay, long-OK or keys' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $callers = @($subs.Keys | Where-Object { $_ -ne 'cancelReconnect' -and $subs[$_] -match 'cancelReconnect\(\)' } | Sort-Object)
+        ($callers -join ',') | Should Be 'exitPlayer,onPlayCommand,playIndex,showErrorDialog'
+        $subs['cancelReconnect'] | Should Match '(?s)m\.reconnectTimer\.control = "stop"\s+m\.reconnectPending = false'
+        $touch = @()
+        foreach ($n in 'openZapper', 'closeZapper', 'onZapperSelected', 'onZapperFocused', 'showOverlay', 'hideOverlay', 'onOkLongPress', 'onKeyEvent', 'playPrevious') {
+            $subs.ContainsKey($n) | Should Be $true
+            if ($subs[$n] -match 'reconnect|incidentOpen') { $touch += $n }
+        }
+        ($touch -join ',') | Should Be ''
+    }
+
+    It 'onStableTimer refills the budget only while playing and after its deadline; the stable timer starts on playing and stops elsewhere' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['onStableTimer'] | Should Match '(?s)^sub onStableTimer\(\)\s+if not m\.active then return\s+if m\.video\.state <> "playing" then return\s+if m\.stableDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.stableDeadline - 0\.25\s+rearmUntil\(m\.stableTimer, m\.stableDeadline\)\s+return\s+end if\s+m\.autoRetriesLeft = m\.lim\.BUDGET_PLAYED\s+print "\[PLAY\] stable"'
+        $state = $subs['onVideoStateChange']
+        $state | Should Match 'if state <> "playing" then disarmStableTimer\(\)'
+        $state | Should Match '(?s)else if state = "playing".*?armStableTimer\(\).*?else if state = "error"'
+        foreach ($n in 'onIncident', 'playIndex', 'exitPlayer', 'showErrorDialog') { $subs[$n] | Should Match 'disarmStableTimer\(\)' }
+        $subs['armStableTimer'] | Should Match 'm\.stableTimer\.duration = m\.lim\.STABLE_SEC'
+    }
+
+    It 'the hard cap of restarts in a window is checked before any restart is scheduled and fed by restartCurrent' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['onIncident'] | Should Match 'if m\.autoRetriesLeft > 0 and restartsInWindow\(\) < m\.lim\.CAP_COUNT'
+        $subs['restartsInWindow'] | Should Match 'if now - st < m\.lim\.CAP_WINDOW then kept\.Push\(st\)'
+        $subs['restartCurrent'] | Should Match 'm\.reconnectStamps\.Push\(Uptime\(0\)\)'
+        $subs['playIndex'] | Should Match 'm\.reconnectStamps = \[\]'
+    }
+
+    It 'a queued stale timer fire is ignored: deadlines come from the global Uptime and a disarm sets them to never' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['armStallWatchdog'] | Should Match 'm\.stallDeadline = Uptime\(0\) \+ seconds'
+        $subs['armReconnectTimer'] | Should Match 'm\.reconnectDeadline = Uptime\(0\) \+ seconds'
+        $subs['armStableTimer'] | Should Match 'm\.stableDeadline = Uptime\(0\) \+ m\.lim\.STABLE_SEC'
+        $subs['disarmStallWatchdog'] | Should Match 'm\.stallDeadline = m\.lim\.NEVER'
+        $subs['disarmStableTimer'] | Should Match 'm\.stableDeadline = m\.lim\.NEVER'
+        $subs['onStallTimeout'] | Should Match 'Uptime\(0\) < m\.stallDeadline - 0\.25'
+        $subs['onReconnectTimer'] | Should Match 'Uptime\(0\) < m\.reconnectDeadline - 0\.25'
+        $subs['onStableTimer'] | Should Match 'Uptime\(0\) < m\.stableDeadline - 0\.25'
+    }
+
+    It 'the reconnect caption replaces Loading while set, is shown by onIncident itself and cleared by playing and playIndex' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $state = $subs['onVideoStateChange']
+        $iCap = $state.IndexOf('if m.reconnectCaption <> ""')
+        $iLoad = $state.IndexOf('"Loading: "')
+        $iCap | Should BeGreaterThan 0
+        ($iCap -lt $iLoad) | Should Be $true
+        $state | Should Match '(?s)else if state = "playing".*?m\.reconnectCaption = "".*?else if state = "error"'
+        $subs['playIndex'] | Should Match 'm\.reconnectCaption = ""'
+        $subs['onIncident'] | Should Match '(?s)m\.reconnectCaption = "Reconnecting\.\.\. \(" \+ attempt\.ToStr\(\) \+ "/" \+ total\.ToStr\(\) \+ "\)".*?m\.spinner\.visible = true.*?m\.loadingLabel\.text = m\.reconnectCaption\s+m\.loadingLabel\.visible = true'
+    }
+
+    It 'a buffering seen while a restart is pending or an incident is open arms no watchdog' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $state = $subs['onVideoStateChange']
+        $iGuard = $state.IndexOf('if m.reconnectPending or m.incidentOpen then return')
+        $iArm = $state.IndexOf('armStallWatchdog(m.lim.STALL_REBUFFER)')
+        $iGuard | Should BeGreaterThan 0
+        ($iGuard -lt $iArm) | Should Be $true
+    }
+
+    It 'the [PLAY] console lines are the specified five and never carry a channel name or URL' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $prints = @([regex]::Matches($code, '(?m)^\s*print "\[PLAY\][^\r\n]*') | ForEach-Object { $_.Value.Trim() })
+        $prints.Count | Should Be 5
+        $joined = $prints -join "`n"
+        foreach ($need in '[PLAY] incident kind=', '[PLAY] gave up', '[PLAY] stable', '[PLAY] reconnect ok attempt=', '[PLAY] rebuffer ms=') { $joined.Contains($need) | Should Be $true }
+        $bad = @($prints | Where-Object { $_ -match '\.name|recentName|channel|title|\.url|playlist|group' })
+        ($bad -join ' | ') | Should Be ''
+    }
+
+    It 'playIndex starts every explicit play with a fresh budget, a clear incident state and the new-channel watchdog' {
+        $play = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs)))['playIndex']
+        $iCancel = $play.IndexOf('cancelReconnect()')
+        $iArm = $play.IndexOf('armStallWatchdog(m.lim.STALL_NEW)')
+        $iCancel | Should BeGreaterThan 0
+        ($iCancel -lt $iArm) | Should Be $true
+        foreach ($need in 'm.incidentOpen = false', 'm.playedSinceStart = false', 'm.reconnectStamps = []', 'disarmStableTimer()') { $play.Contains($need) | Should Be $true }
+    }
+
+    It 'm.active becomes true only in playIndex and false only in init and exitPlayer' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $subs = Get-BrsSubBodies $code
+        ([regex]::Matches($code, 'm\.active\s*=\s*true')).Count | Should Be 1
+        $subs['playIndex'] | Should Match 'm\.active = true'
+        $off = @($subs.Keys | Where-Object { $subs[$_] -match 'm\.active\s*=\s*false' } | Sort-Object)
+        ($off -join ',') | Should Be 'exitPlayer,init'
+    }
+
+    It 'the two new timers exist in the XML and are found and observed in init' {
+        $xml = Get-Content -Raw (Join-Path $projectRoot 'components\PlayerScreen.xml')
+        $xml | Should Match '<Timer id="reconnectTimer" '
+        $xml | Should Match '<Timer id="stableTimer" '
+        $init = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs)))['init']
+        $init | Should Match 'm\.reconnectTimer = m\.top\.findNode\("reconnectTimer"\)'
+        $init | Should Match 'm\.stableTimer = m\.top\.findNode\("stableTimer"\)'
+        $init | Should Match 'm\.reconnectTimer\.observeField\("fire", "onReconnectTimer"\)'
+        $init | Should Match 'm\.stableTimer\.observeField\("fire", "onStableTimer"\)'
+    }
+
+    It 'a rebuffer is timed only when a buffering follows playing, and the reconnect-ok line comes from the first playing after a restart' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $state = $subs['onVideoStateChange']
+        $state | Should Match 'if m\.hasPlayed and prev = "playing" then m\.rebufferStart = Uptime\(0\)'
+        $state | Should Match '(?s)if m\.awaitingOk\s+m\.awaitingOk = false\s+print "\[PLAY\] reconnect ok attempt="'
+        $subs['restartCurrent'] | Should Match 'm\.awaitingOk = true'
+    }
+
+    It 'the key and state beacons are written from the player and the scene' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $subs = Get-BrsSubBodies $code
+        $lines = @($subs['onKeyEvent'] -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $lines[1] | Should Be 'if press then m.global.lastKeySec = m.global.nowSec'
+        $subs['onVideoStateChange'] | Should Match 'if m\.active then m\.global\.playerState = state'
+        $subs['exitPlayer'] | Should Match 'm\.global\.playerState = "off"'
+        $scene = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $mainBrs)))['onKeyEvent']
+        $sl = @($scene -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+        $sl[1] | Should Be 'if press then m.global.lastKeySec = m.global.nowSec'
+    }
+}
+
+Describe 'Health beat (1.4.0, source/main.brs)' {
+    It 'the global fields are created on the global node BEFORE the scene exists' {
+        $code = Get-BrsCode (Get-Content -Raw $entryBrs)
+        $iNode = $code.IndexOf('gn = screen.getGlobalNode()')
+        $iAdd = $code.IndexOf('gn.addFields({ lastKeySec: 0, playerState: "off" })')
+        $iScene = $code.IndexOf('screen.CreateScene("MainScene")')
+        $iNode | Should BeGreaterThan 0
+        ($iNode -lt $iAdd) | Should Be $true
+        ($iAdd -lt $iScene) | Should Be $true
+    }
+
+    It 'the loop wakes every 300 s and the beat runs on the timeout' {
+        $code = Get-BrsCode (Get-Content -Raw $entryBrs)
+        $code | Should Match 'msg = wait\(300000, m\.port\)'
+        $code | Should Not Match 'wait\(0'
+        $code | Should Match '(?s)if msg = invalid\s+nowSec = .*?print "\[HEALTH\] up="'
+    }
+
+    It 'only the registry section diag is opened or written, with one fixed key' {
+        $code = Get-BrsCode (Get-Content -Raw $entryBrs)
+        $sections = @([regex]::Matches($code, 'roRegistrySection", "(\w+)"\)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+        ($sections -join ',') | Should Be 'diag'
+        ([regex]::Matches($code, 'roRegistrySection')).Count | Should Be 2
+        ([regex]::Matches($code, '\.Write\(')).Count | Should Be 1
+        $code | Should Match 'sec\.Write\("lastSession", record\)'
+        $code | Should Not Match 'userdata|settings|getRegistrySection|ChannelStore|Delete\('
+    }
+
+    It 'the record and the console lines are built from named variables only, never a channel, URL or token' {
+        $raw = Get-Content -Raw $entryBrs
+        $code = Get-BrsCode $raw
+        $code | Should Not Match '(?i)playlist|channel|\burl\b|token|\.name|title|m\.top'
+        $code | Should Match 'return "start=" \+ startSec\.ToStr\(\) \+ ";beat=" \+ beatSec\.ToStr\(\) \+ ";keyAge=" \+ keyAge\.ToStr\(\) \+ ";video=" \+ videoState \+ ";clean=" \+ clean\.ToStr\(\)'
+        $prints = @([regex]::Matches($code, '(?m)^\s*print [^\r\n]*') | ForEach-Object { $_.Value.Trim() })
+        $prints.Count | Should Be 2
+        foreach ($p in $prints) { $p | Should Match '^print "\[HEALTH\] ' }
+    }
+
+    It 'clean=1 is written once, on isScreenClosed, and the launch and beat records say clean=0' {
+        $code = Get-BrsCode (Get-Content -Raw $entryBrs)
+        ([regex]::Matches($code, 'buildSessionRecord\([^\r\n]*, 1\)')).Count | Should Be 1
+        ([regex]::Matches($code, 'buildSessionRecord\([^\r\n]*, 0\)')).Count | Should Be 2
+        $code | Should Match '(?s)if msg\.isScreenClosed\(\)(?:(?!end if).)*?buildSessionRecord\([^\r\n]*, 1\)\)\s+return'
+    }
+
+    It 'the previous session is reported before the launch record overwrites it' {
+        $code = Get-BrsCode (Get-Content -Raw $entryBrs)
+        $iReport = $code.IndexOf('reportPreviousSession()')
+        $iWrite = $code.IndexOf('writeSession(buildSessionRecord(startSec, startSec')
+        $iReport | Should BeGreaterThan 0
+        ($iReport -lt $iWrite) | Should Be $true
+        $code | Should Match 'print "\[HEALTH\] previous session: lasted="'
+    }
+}
+
+Describe 'Reconnect audit fixes (1.4.0)' {
+    It 'the never sentinel is one named limit; no other numeric deadline literal exists' {
+        $code = Get-BrsCode (Get-Content -Raw $playerBrs)
+        $subs = Get-BrsSubBodies $code
+        ([regex]::Matches($code, '1000000000')).Count | Should Be 1
+        $code | Should Not Match '1\.0e9'
+        foreach ($n in 'disarmStallWatchdog', 'disarmStableTimer', 'cancelReconnect') { $subs[$n] | Should Match 'Deadline = m\.lim\.NEVER' }
+        $subs['init'] | Should Match 'm\.stallDeadline = m\.lim\.NEVER'
+        $subs['init'] | Should Match 'm\.stableDeadline = m\.lim\.NEVER'
+        $subs['init'] | Should Match 'm\.reconnectDeadline = m\.lim\.NEVER'
+    }
+
+    It 'each timer handler ignores a disarmed timer and re-arms THE SAME timer to its own deadline when a live fire looks early' {
+        $subs = Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs))
+        $subs['onStallTimeout'] | Should Match '(?s)if m\.stallDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.stallDeadline - 0\.25\s+rearmUntil\(m\.stallTimer, m\.stallDeadline\)\s+return\s+end if'
+        $subs['onReconnectTimer'] | Should Match '(?s)if m\.reconnectDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.reconnectDeadline - 0\.25\s+rearmUntil\(m\.reconnectTimer, m\.reconnectDeadline\)\s+return\s+end if'
+        $subs['onStableTimer'] | Should Match '(?s)if m\.stableDeadline >= m\.lim\.NEVER then return\s+if Uptime\(0\) < m\.stableDeadline - 0\.25\s+rearmUntil\(m\.stableTimer, m\.stableDeadline\)\s+return\s+end if'
+    }
+
+    It 'rearmUntil restarts the timer for the time left, never under 0.3 s, by stop-set-start, and leaves the deadline alone' {
+        $b = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs)))['rearmUntil']
+        $b | Should Match '(?s)^sub rearmUntil\(timer as object, deadline as float\)\s+secs = deadline - Uptime\(0\)\s+if secs < 0\.3 then secs = 0\.3\s+timer\.control = "stop"\s+timer\.duration = secs\s+timer\.control = "start"\s+end sub'
+        $b | Should Not Match 'deadline\s*=(?!=)'
+    }
+
+    It 'the reconnect branch of onIncident stops the Recent timer and holds Recent before the back-off is armed' {
+        $b = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs)))['onIncident']
+        $iBudget = $b.IndexOf('if m.autoRetriesLeft > 0 and restartsInWindow()')
+        $iStop = $b.IndexOf('m.recentTimer.control = "stop"')
+        $iHold = $b.IndexOf('m.recentPending = not m.prevQualified')
+        $iArm = $b.IndexOf('armReconnectTimer(m.lim.BACKOFF[slot])')
+        $iGaveUp = $b.IndexOf('print "[PLAY] gave up"')
+        $iBudget | Should BeGreaterThan 0
+        ($iBudget -lt $iStop) | Should Be $true
+        ($iStop -lt $iHold) | Should Be $true
+        ($iHold -lt $iArm) | Should Be $true
+        ($iArm -lt $iGaveUp) | Should Be $true
+        $b | Should Not Match 'recentName'
+    }
+
+    It 'restartCurrent sets its state and arms the watchdog BEFORE the play command, which is its last statement' {
+        $b = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs)))['restartCurrent']
+        $iPlay = $b.IndexOf('m.video.control = "play"')
+        $iPlay | Should BeGreaterThan 0
+        foreach ($need in 'm.hasPlayed = false', 'armStallWatchdog(m.lim.STALL_RESTART)', 'm.incidentOpen = false', 'm.reconnectPending = false', 'm.awaitingOk = true', 'm.video.content = node') {
+            $i = $b.IndexOf($need)
+            $i | Should BeGreaterThan 0
+            ($i -lt $iPlay) | Should Be $true
+            ($b.LastIndexOf($need) -lt $iPlay) | Should Be $true
+        }
+        $b | Should Match '(?s)m\.video\.control = "play"\s+end sub'
+    }
+
+    It 'onPlayCommand cancels a pending reconnect before the empty-playlist return' {
+        $b = (Get-BrsSubBodies (Get-BrsCode (Get-Content -Raw $playerBrs)))['onPlayCommand']
+        $iCancel = $b.IndexOf('cancelReconnect()')
+        $iEmpty = $b.IndexOf('m.top.playlist.Count() = 0 then return')
+        $iCancel | Should BeGreaterThan 0
+        $iEmpty | Should BeGreaterThan 0
+        ($iCancel -lt $iEmpty) | Should Be $true
     }
 }

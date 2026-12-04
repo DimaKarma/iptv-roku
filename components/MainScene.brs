@@ -374,6 +374,7 @@ sub showNotice(msg as string)
 end sub
 
 function onKeyEvent(key as string, press as boolean) as boolean
+    if press then m.global.lastKeySec = m.global.nowSec
     handled = false
     if press
         if m.onboardingGroup.visible
